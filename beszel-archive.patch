@@ -1,0 +1,403 @@
+diff --git a/internal/hub/api.go b/internal/hub/api.go
+index c57d8dc..d09d1d8 100644
+--- a/internal/hub/api.go
++++ b/internal/hub/api.go
+@@ -123,6 +123,8 @@ func (h *Hub) registerApiRoutes(se *core.ServeEvent) error {
+ 	// update / delete user alerts
+ 	apiAuth.POST("/user-alerts", alerts.UpsertUserAlerts)
+ 	apiAuth.DELETE("/user-alerts", alerts.DeleteUserAlerts)
++	// ARCHIVE FORK: manual export+import trigger, see archive_refresh.go
++	apiAuth.POST("/archive-refresh", h.archiveRefresh).BindFunc(excludeReadOnlyRole)
+ 	// refresh SMART devices for a system
+ 	apiAuth.POST("/smart/refresh", h.refreshSmartData).BindFunc(excludeReadOnlyRole)
+ 	// refresh ZFS pool details for a system
+diff --git a/internal/hub/archive_refresh.go b/internal/hub/archive_refresh.go
+new file mode 100644
+index 0000000..66edae9
+--- /dev/null
++++ b/internal/hub/archive_refresh.go
+@@ -0,0 +1,54 @@
++package hub
++
++// ARCHIVE FORK: manual "Refresh archive" trigger.
++//
++// The hub runs in a scratch container and cannot run anything on the host, so
++// the refresh is a file handshake: POST /api/beszel/archive-refresh writes
++// <data dir>/archive-refresh/request, a systemd path unit on the host watches
++// that file and runs beszel-archive.service (export from the live hub, import
++// into this one), and the import step writes its summary to
++// <data dir>/archive-refresh/result. The request blocks until the result
++// appears (or times out) so the UI can show what happened.
++
++import (
++	"net/http"
++	"os"
++	"path/filepath"
++	"time"
++
++	"github.com/pocketbase/pocketbase/core"
++)
++
++const archiveRefreshTimeout = 120 * time.Second
++
++func (h *Hub) archiveRefresh(e *core.RequestEvent) error {
++	dir := filepath.Join(e.App.DataDir(), "archive-refresh")
++	if err := os.MkdirAll(dir, 0o755); err != nil {
++		return e.InternalServerError("", err)
++	}
++	requestPath := filepath.Join(dir, "request")
++	resultPath := filepath.Join(dir, "result")
++
++	// a stale result from an earlier run must not be mistaken for this one
++	_ = os.Remove(resultPath)
++	started := time.Now()
++	if err := os.WriteFile(requestPath, []byte(started.UTC().Format(time.RFC3339)+"\n"), 0o644); err != nil {
++		return e.InternalServerError("", err)
++	}
++
++	deadline := started.Add(archiveRefreshTimeout)
++	for time.Now().Before(deadline) {
++		if data, err := os.ReadFile(resultPath); err == nil && len(data) > 0 {
++			return e.JSON(http.StatusOK, map[string]any{
++				"ok":      true,
++				"summary": string(data),
++				"seconds": int(time.Since(started).Seconds()),
++			})
++		}
++		time.Sleep(500 * time.Millisecond)
++	}
++	return e.JSON(http.StatusGatewayTimeout, map[string]any{
++		"ok":    false,
++		"error": "no result from the host within 120 s — is beszel-archive-refresh.path active?",
++	})
++}
+diff --git a/internal/records/records_deletion.go b/internal/records/records_deletion.go
+index 6632ded..c143cd2 100644
+--- a/internal/records/records_deletion.go
++++ b/internal/records/records_deletion.go
+@@ -72,7 +72,7 @@ func deleteOldSystemStats(app core.App) error {
+ 		{recordType: "10m", retention: 12 * time.Hour},       // 12 hours
+ 		{recordType: "20m", retention: 24 * time.Hour},       // 1 day
+ 		{recordType: "120m", retention: 7 * 24 * time.Hour},  // 7 days
+-		{recordType: "480m", retention: 30 * 24 * time.Hour}, // 30 days
++		{recordType: "480m", retention: 100 * 365 * 24 * time.Hour}, // ARCHIVE FORK: effectively forever (upstream: 30 days)
+ 	}
+ 
+ 	now := time.Now().UTC()
+diff --git a/internal/site/src/components/charts/chart-time-select.tsx b/internal/site/src/components/charts/chart-time-select.tsx
+index ab3473a..133a739 100644
+--- a/internal/site/src/components/charts/chart-time-select.tsx
++++ b/internal/site/src/components/charts/chart-time-select.tsx
+@@ -24,7 +24,7 @@ export default memo(function ChartTimeSelect({
+ 	})
+ 
+ 	return (
+-		<Select defaultValue="1h" value={chartTime} onValueChange={(value: ChartTimes) => $chartTime.set(value)}>
++		<Select defaultValue="30d" value={chartTime} onValueChange={(value: ChartTimes) => $chartTime.set(value)}>
+ 			<SelectTrigger className={cn(className, "relative ps-10 pe-5")}>
+ 				<HistoryIcon className="h-4 w-4 absolute start-4 top-1/2 -translate-y-1/2 opacity-85" />
+ 				<SelectValue />
+diff --git a/internal/site/src/components/navbar.tsx b/internal/site/src/components/navbar.tsx
+index 956338f..6fb81be 100644
+--- a/internal/site/src/components/navbar.tsx
++++ b/internal/site/src/components/navbar.tsx
+@@ -9,6 +9,7 @@ import {
+ 	LogsIcon,
+ 	MenuIcon,
+ 	PlusIcon,
++	RefreshCwIcon,
+ 	SearchIcon,
+ 	ServerIcon,
+ 	SettingsIcon,
+@@ -31,6 +32,7 @@ import {
+ } from "@/components/ui/dropdown-menu"
+ import { isAdmin, isReadOnlyUser, logOut, pb } from "@/lib/api"
+ import { cn, runOnce } from "@/lib/utils"
++import { toast } from "@/components/ui/use-toast"
+ import { AddSystemDialog } from "./add-system"
+ import { Logo } from "./logo"
+ import { ModeToggle } from "./mode-toggle"
+@@ -44,6 +46,27 @@ const isMac = navigator.platform.toUpperCase().indexOf("MAC") >= 0
+ export default function Navbar() {
+ 	const [addSystemDialogOpen, setAddSystemDialogOpen] = useState(false)
+ 	const [commandPaletteOpen, setCommandPaletteOpen] = useState(false)
++	// ARCHIVE FORK: manual refresh (export from the live hub + import here)
++	const [refreshing, setRefreshing] = useState(false)
++	const refreshArchive = async () => {
++		if (refreshing) return
++		setRefreshing(true)
++		try {
++			const res = await pb.send<{ ok: boolean; summary?: string; error?: string; seconds?: number }>(
++				"/api/beszel/archive-refresh",
++				{ method: "POST" }
++			)
++			if (!res.ok) throw new Error(res.error ?? "refresh failed")
++			toast({
++				title: t`Archive refreshed`,
++				description: `${res.summary?.trim()} (${res.seconds}s) — reloading…`,
++			})
++			setTimeout(() => location.reload(), 1500)
++		} catch (e) {
++			toast({ title: t`Archive refresh failed`, description: (e as Error).message, variant: "destructive" })
++			setRefreshing(false)
++		}
++	}
+ 
+ 	const AdminLinks = AdminDropdownGroup()
+ 
+@@ -124,6 +147,12 @@ export default function Navbar() {
+ 									<DropdownMenuSubContent>{AdminLinks}</DropdownMenuSubContent>
+ 								</DropdownMenuSub>
+ 							)}
++							{!isReadOnlyUser() && (
++								<DropdownMenuItem className="flex items-center" onSelect={refreshArchive} disabled={refreshing}>
++									<RefreshCwIcon className={cn("h-4 w-4 me-2.5", refreshing && "animate-spin")} />
++									<Trans>Refresh archive</Trans>
++								</DropdownMenuItem>
++							)}
+ 							{!isReadOnlyUser() && (
+ 								<DropdownMenuItem
+ 									className="flex items-center"
+@@ -217,6 +246,12 @@ export default function Navbar() {
+ 						</DropdownMenuItem>
+ 					</DropdownMenuContent>
+ 				</DropdownMenu>
++				{!isReadOnlyUser() && (
++					<Button variant="outline" className="flex gap-1 ms-2" onClick={refreshArchive} disabled={refreshing}>
++						<RefreshCwIcon className={cn("h-4 w-4 -ms-1", refreshing && "animate-spin")} />
++						<Trans>Refresh archive</Trans>
++					</Button>
++				)}
+ 				{!isReadOnlyUser() && (
+ 					<Button variant="outline" className="flex gap-1 ms-2" onClick={() => setAddSystemDialogOpen(true)}>
+ 						<PlusIcon className="h-4 w-4 -ms-1" />
+diff --git a/internal/site/src/components/routes/system/chart-data.ts b/internal/site/src/components/routes/system/chart-data.ts
+index 8769caa..2068d54 100644
+--- a/internal/site/src/components/routes/system/chart-data.ts
++++ b/internal/site/src/components/routes/system/chart-data.ts
+@@ -18,9 +18,9 @@ export const cache = new Map<
+ >()
+ 
+ // create ticks and domain for charts
+-export function getTimeData(chartTime: ChartTimes, lastCreated: number) {
++export function getTimeData(chartTime: ChartTimes, lastCreated: number, firstCreated = 0) {
+ 	const cached = cache.get("td") as ChartTimeData | undefined
+-	if (cached && cached.chartTime === chartTime) {
++	if (cached && cached.chartTime === chartTime && chartTime !== "all") {
+ 		if (!lastCreated || cached.time >= lastCreated) {
+ 			return cached.data
+ 		}
+@@ -28,11 +28,15 @@ export function getTimeData(chartTime: ChartTimes, lastCreated: number) {
+ 
+ 	// const buffer = chartTime === "1m" ? 400 : 20_000
+ 	const now = new Date(Date.now())
+-	const startTime = chartTimeData[chartTime].getOffset(now)
++	// ARCHIVE FORK: "all" spans from the earliest stored record (fallback 30 days while empty)
++	const startTime =
++		chartTime === "all"
++			? new Date(firstCreated || chartTimeData["30d"].getOffset(now).getTime())
++			: chartTimeData[chartTime].getOffset(now)
+ 	const ticks = timeTicks(startTime, now, chartTimeData[chartTime].ticks ?? 12).map((date) => date.getTime())
+ 	const data = {
+ 		ticks,
+-		domain: [chartTimeData[chartTime].getOffset(now).getTime(), now.getTime()],
++		domain: [startTime.getTime(), now.getTime()],
+ 	}
+ 	cache.set("td", { time: now.getTime(), data, chartTime })
+ 	return data
+diff --git a/internal/site/src/components/routes/system/use-system-data.ts b/internal/site/src/components/routes/system/use-system-data.ts
+index c83d2df..e0042a1 100644
+--- a/internal/site/src/components/routes/system/use-system-data.ts
++++ b/internal/site/src/components/routes/system/use-system-data.ts
+@@ -85,7 +85,7 @@ export function useSystemData(id: string) {
+ 	// hide 1m chart time if system agent version is less than 0.13.0
+ 	useEffect(() => {
+ 		if (parseSemVer(system?.info?.v) < parseSemVer("0.13.0")) {
+-			$chartTime.set("1h")
++			$chartTime.set("30d")
+ 		}
+ 	}, [system?.info?.v])
+ 
+@@ -112,7 +112,7 @@ export function useSystemData(id: string) {
+ 			return
+ 		}
+ 		if (system.status !== SystemStatus.Up || parseSemVer(system?.info?.v).minor < 13) {
+-			$chartTime.set("1h")
++			$chartTime.set("30d")
+ 			return
+ 		}
+ 		let isFirst = true
+@@ -155,12 +155,14 @@ export function useSystemData(id: string) {
+ 			(systemStats.at(-1)?.created as number) ?? 0,
+ 			(containerData.at(-1)?.created as number) ?? 0
+ 		)
++		// ARCHIVE FORK: the "all" range starts at the earliest stored record
++		const firstCreated = (systemStats.find((r) => r.created !== null)?.created as number) ?? 0
+ 		return {
+ 			systemStats,
+ 			containerData,
+ 			chartTime,
+ 			orientation: direction === "rtl" ? "right" : "left",
+-			...getTimeData(chartTime, lastCreated),
++			...getTimeData(chartTime, lastCreated, firstCreated),
+ 			agentVersion,
+ 		}
+ 	}, [systemStats, containerData, direction])
+diff --git a/internal/site/src/lib/stores.ts b/internal/site/src/lib/stores.ts
+index 0778c1a..1689a9e 100644
+--- a/internal/site/src/lib/stores.ts
++++ b/internal/site/src/lib/stores.ts
+@@ -32,7 +32,10 @@ export const $publicKey = atom("")
+ export const $newVersion = atom<UpdateInfo | undefined>()
+ 
+ /** Chart time period */
+-export const $chartTime = atom<ChartTimes>("1h")
++// ARCHIVE FORK: 30d is the shortest range this build has
++const ARCHIVE_CHART_TIMES: ChartTimes[] = ["30d", "90d", "1y", "all"]
++export const DEFAULT_CHART_TIME: ChartTimes = "30d"
++export const $chartTime = atom<ChartTimes>(DEFAULT_CHART_TIME)
+ 
+ /** Whether to display average or max chart values */
+ export const $maxValues = atom(false)
+@@ -50,13 +53,16 @@ export const $maxValues = atom(false)
+ 
+ /** User settings */
+ export const $userSettings = map<UserSettings>({
+-	chartTime: "1h",
++	chartTime: DEFAULT_CHART_TIME,
+ 	emails: [pb.authStore.record?.email || ""],
+ 	unitNet: Unit.Bytes,
+ 	unitTemp: Unit.Celsius,
+ })
+ // update chart time on change
+-listenKeys($userSettings, ["chartTime"], ({ chartTime }) => $chartTime.set(chartTime))
++listenKeys($userSettings, ["chartTime"], ({ chartTime }) =>
++	// a setting saved by upstream (e.g. "1h") must not select a range this build no longer has
++	$chartTime.set(ARCHIVE_CHART_TIMES.includes(chartTime) ? chartTime : DEFAULT_CHART_TIME)
++)
+ 
+ /** Container chart filter */
+ export const $containerFilter = atom("")
+diff --git a/internal/site/src/lib/utils.ts b/internal/site/src/lib/utils.ts
+index d7900bc..e1ca095 100644
+--- a/internal/site/src/lib/utils.ts
++++ b/internal/site/src/lib/utils.ts
+@@ -1,7 +1,7 @@
+ import { plural, t } from "@lingui/core/macro"
+ import { type ClassValue, clsx } from "clsx"
+ import { listenKeys } from "nanostores"
+-import { timeDay, timeHour, timeMinute } from "d3-time"
++import { timeDay } from "d3-time"
+ import { useEffect, useState } from "react"
+ import { twMerge } from "tailwind-merge"
+ import { toast } from "@/components/ui/use-toast"
+@@ -95,6 +95,16 @@ export const formatDay = (timestamp: string) => {
+ 	return dayFormatter.format(new Date(timestamp))
+ }
+ 
++// ARCHIVE FORK: multi-year ranges need the year on the axis
++const dayYearFormatter = new Intl.DateTimeFormat(undefined, {
++	day: "numeric",
++	month: "short",
++	year: "2-digit",
++})
++export const formatDayYear = (timestamp: string) => {
++	return dayYearFormatter.format(new Date(timestamp))
++}
++
+ export const updateFavicon = (() => {
+ 	let prevDownCount = 0
+ 	return (downCount = 0) => {
+@@ -126,46 +136,7 @@ export const updateFavicon = (() => {
+ })()
+ 
+ export const chartTimeData: ChartTimeData = {
+-	"1m": {
+-		type: "1m",
+-		expectedInterval: 2000, // allow a bit of latency for one second updates (#1247)
+-		label: () => t`1 minute`,
+-		format: (timestamp: string) => hourWithSeconds(timestamp),
+-		ticks: 3,
+-		getOffset: (endTime: Date) => timeMinute.offset(endTime, -1),
+-		minVersion: "0.13.0",
+-	},
+-	"1h": {
+-		type: "1m",
+-		expectedInterval: 60_000,
+-		label: () => t`1 hour`,
+-		// ticks: 12,
+-		format: (timestamp: string) => hourWithMinutes(timestamp),
+-		getOffset: (endTime: Date) => timeHour.offset(endTime, -1),
+-	},
+-	"12h": {
+-		type: "10m",
+-		expectedInterval: 60_000 * 10,
+-		label: () => t`12 hours`,
+-		ticks: 12,
+-		format: (timestamp: string) => hourWithMinutes(timestamp),
+-		getOffset: (endTime: Date) => timeHour.offset(endTime, -12),
+-	},
+-	"24h": {
+-		type: "20m",
+-		expectedInterval: 60_000 * 20,
+-		label: () => t`24 hours`,
+-		format: (timestamp: string) => hourWithMinutes(timestamp),
+-		getOffset: (endTime: Date) => timeHour.offset(endTime, -24),
+-	},
+-	"1w": {
+-		type: "120m",
+-		expectedInterval: 60_000 * 120,
+-		label: () => t`1 week`,
+-		ticks: 7,
+-		format: (timestamp: string) => formatDay(timestamp),
+-		getOffset: (endTime: Date) => timeDay.offset(endTime, -7),
+-	},
++	// ARCHIVE FORK: only the 480m tier is ever imported here, so the sub-30-day ranges are gone
+ 	"30d": {
+ 		type: "480m",
+ 		expectedInterval: 60_000 * 480,
+@@ -174,6 +145,31 @@ export const chartTimeData: ChartTimeData = {
+ 		format: (timestamp: string) => formatDay(timestamp),
+ 		getOffset: (endTime: Date) => timeDay.offset(endTime, -30),
+ 	},
++	// ARCHIVE FORK: long ranges over the 480m tier, which this build never deletes
++	"90d": {
++		type: "480m",
++		expectedInterval: 60_000 * 480,
++		label: () => t`90 days`,
++		ticks: 12,
++		format: (timestamp: string) => formatDay(timestamp),
++		getOffset: (endTime: Date) => timeDay.offset(endTime, -90),
++	},
++	"1y": {
++		type: "480m",
++		expectedInterval: 60_000 * 480,
++		label: () => t`1 year`,
++		ticks: 12,
++		format: (timestamp: string) => formatDayYear(timestamp),
++		getOffset: (endTime: Date) => timeDay.offset(endTime, -365),
++	},
++	all: {
++		type: "480m",
++		expectedInterval: 60_000 * 480,
++		label: () => t`All time`,
++		ticks: 12,
++		format: (timestamp: string) => formatDayYear(timestamp),
++		getOffset: () => new Date(0),
++	},
+ }
+ 
+ /** Format number to x decimal places, without trailing zeros */
+diff --git a/internal/site/src/types.d.ts b/internal/site/src/types.d.ts
+index 6a00178..cb2cbef 100644
+--- a/internal/site/src/types.d.ts
++++ b/internal/site/src/types.d.ts
+@@ -336,7 +336,7 @@ export interface ContainerRecord extends RecordModel {
+ 	updated: number
+ }
+ 
+-export type ChartTimes = "1m" | "1h" | "12h" | "24h" | "1w" | "30d"
++export type ChartTimes = "1m" | "1h" | "12h" | "24h" | "1w" | "30d" | "90d" | "1y" | "all"
+ 
+ export interface ChartTimeData {
+ 	[key: string]: {

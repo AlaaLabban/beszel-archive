@@ -1,0 +1,10 @@
+[Unit]
+Description=Archive Beszel 480m records to JSONL and feed the archive hub
+After=docker.service
+
+[Service]
+Type=oneshot
+EnvironmentFile=__ROOT__/beszel-archive.env
+ExecStart=/usr/bin/python3 __ROOT__/export-480m.py
+ExecStart=/usr/bin/python3 __ROOT__/import-archive.py
+SyslogIdentifier=beszel-archive

@@ -1,0 +1,18 @@
+# Beszel ARCHIVE hub — a patched build of henrygd/beszel that never expires the
+# 480m (8-hour average) tier and shows 30d / 90d / 1y / all-time charts.
+# It has no agent of its own: the export/import scripts feed it from your
+# normal hub's database. Build the image first with ./build.sh.
+services:
+  beszel-archive:
+    image: beszel-archive:local
+    container_name: beszel-archive
+    restart: unless-stopped
+    labels:
+      # locally built image — stop Watchtower trying (and failing) to pull it
+      com.centurylinklabs.watchtower.enable: "false"
+    environment:
+      APP_URL: http://localhost:8091   # set to the address you actually open it on
+    ports:
+      - 8091:8090
+    volumes:
+      - ./beszel_data:/beszel_data

@@ -1,0 +1,9 @@
+[Unit]
+Description=Run the Beszel archive sync when the archive hub's Refresh button writes a request
+
+[Path]
+PathModified=__ROOT__/beszel_data/archive-refresh/request
+Unit=beszel-archive.service
+
+[Install]
+WantedBy=multi-user.target
