@@ -72,18 +72,67 @@ index 0000000..66edae9
 +	})
 +}
 diff --git a/internal/records/records_deletion.go b/internal/records/records_deletion.go
-index 6632ded..c143cd2 100644
+index 6632ded..88a55fa 100644
 --- a/internal/records/records_deletion.go
 +++ b/internal/records/records_deletion.go
-@@ -72,7 +72,7 @@ func deleteOldSystemStats(app core.App) error {
- 		{recordType: "10m", retention: 12 * time.Hour},       // 12 hours
- 		{recordType: "20m", retention: 24 * time.Hour},       // 1 day
- 		{recordType: "120m", retention: 7 * 24 * time.Hour},  // 7 days
+@@ -68,11 +68,11 @@ func deleteOldSystemStats(app core.App) error {
+ 		retention  time.Duration
+ 	}
+ 	recordData := []RecordDeletionData{
+-		{recordType: "1m", retention: time.Hour},             // 1 hour
+-		{recordType: "10m", retention: 12 * time.Hour},       // 12 hours
+-		{recordType: "20m", retention: 24 * time.Hour},       // 1 day
+-		{recordType: "120m", retention: 7 * 24 * time.Hour},  // 7 days
 -		{recordType: "480m", retention: 30 * 24 * time.Hour}, // 30 days
++		{recordType: "1m", retention: 2 * 24 * time.Hour},           // ARCHIVE FORK: covers the "24 hours (1m)" range (upstream: 1 hour)
++		{recordType: "10m", retention: 12 * time.Hour},              // 12 hours
++		{recordType: "20m", retention: 31 * 24 * time.Hour},         // ARCHIVE FORK: covers the "30 days (20m)" range (upstream: 1 day)
++		{recordType: "120m", retention: 7 * 24 * time.Hour},         // 7 days
 +		{recordType: "480m", retention: 100 * 365 * 24 * time.Hour}, // ARCHIVE FORK: effectively forever (upstream: 30 days)
  	}
  
  	now := time.Now().UTC()
+diff --git a/internal/records/records_deletion_test.go b/internal/records/records_deletion_test.go
+index 5caece6..d69b991 100644
+--- a/internal/records/records_deletion_test.go
++++ b/internal/records/records_deletion_test.go
+@@ -50,11 +50,11 @@ func TestDeleteOldRecords(t *testing.T) {
+ 	})
+ 	require.NoError(t, err)
+ 	// created is autodate field, so we need to set it manually
+-	record.SetRaw("created", now.UTC().Add(-2*time.Hour).Format(types.DefaultDateLayout))
++	record.SetRaw("created", now.UTC().Add(-72*time.Hour).Format(types.DefaultDateLayout))
+ 	err = hub.SaveNoValidate(record)
+ 	require.NoError(t, err)
+ 	require.NotNil(t, record)
+-	require.InDelta(t, record.GetDateTime("created").Time().UTC().Unix(), now.UTC().Add(-2*time.Hour).Unix(), 1)
++	require.InDelta(t, record.GetDateTime("created").Time().UTC().Unix(), now.UTC().Add(-72*time.Hour).Unix(), 1)
+ 	require.Equal(t, record.Get("system"), system.Id)
+ 	require.Equal(t, record.Get("type"), "1m")
+ 
+@@ -131,16 +131,16 @@ func TestDeleteOldSystemStats(t *testing.T) {
+ 		ageFromNow   time.Duration
+ 		description  string
+ 	}{
+-		{"1m", time.Hour, true, 30 * time.Minute, "1m record within 1 hour should be kept"},
+-		{"1m", time.Hour, false, 2 * time.Hour, "1m record older than 1 hour should be deleted"},
++		{"1m", 48 * time.Hour, true, 25 * time.Hour, "1m record within 2 days should be kept"},
++		{"1m", 48 * time.Hour, false, 49 * time.Hour, "1m record older than 2 days should be deleted"},
+ 		{"10m", 12 * time.Hour, true, 6 * time.Hour, "10m record within 12 hours should be kept"},
+ 		{"10m", 12 * time.Hour, false, 24 * time.Hour, "10m record older than 12 hours should be deleted"},
+-		{"20m", 24 * time.Hour, true, 12 * time.Hour, "20m record within 24 hours should be kept"},
+-		{"20m", 24 * time.Hour, false, 48 * time.Hour, "20m record older than 24 hours should be deleted"},
++		{"20m", 31 * 24 * time.Hour, true, 30 * 24 * time.Hour, "20m record within 31 days should be kept"},
++		{"20m", 31 * 24 * time.Hour, false, 32 * 24 * time.Hour, "20m record older than 31 days should be deleted"},
+ 		{"120m", 7 * 24 * time.Hour, true, 3 * 24 * time.Hour, "120m record within 7 days should be kept"},
+ 		{"120m", 7 * 24 * time.Hour, false, 10 * 24 * time.Hour, "120m record older than 7 days should be deleted"},
+-		{"480m", 30 * 24 * time.Hour, true, 15 * 24 * time.Hour, "480m record within 30 days should be kept"},
+-		{"480m", 30 * 24 * time.Hour, false, 45 * 24 * time.Hour, "480m record older than 30 days should be deleted"},
++		{"480m", 100 * 365 * 24 * time.Hour, true, 15 * 24 * time.Hour, "480m record within 30 days should be kept"},
++		{"480m", 100 * 365 * 24 * time.Hour, true, 3 * 365 * 24 * time.Hour, "480m record three years old should be kept"},
+ 	}
+ 
+ 	// Create test records for both system_stats and container_stats
 diff --git a/internal/site/src/components/charts/chart-time-select.tsx b/internal/site/src/components/charts/chart-time-select.tsx
 index ab3473a..133a739 100644
 --- a/internal/site/src/components/charts/chart-time-select.tsx
@@ -244,7 +293,7 @@ index c83d2df..e0042a1 100644
  		}
  	}, [systemStats, containerData, direction])
 diff --git a/internal/site/src/lib/stores.ts b/internal/site/src/lib/stores.ts
-index 0778c1a..1689a9e 100644
+index 0778c1a..0d532c7 100644
 --- a/internal/site/src/lib/stores.ts
 +++ b/internal/site/src/lib/stores.ts
 @@ -32,7 +32,10 @@ export const $publicKey = atom("")
@@ -253,7 +302,7 @@ index 0778c1a..1689a9e 100644
  /** Chart time period */
 -export const $chartTime = atom<ChartTimes>("1h")
 +// ARCHIVE FORK: 30d is the shortest range this build has
-+const ARCHIVE_CHART_TIMES: ChartTimes[] = ["30d", "90d", "1y", "all"]
++const ARCHIVE_CHART_TIMES: ChartTimes[] = ["24h1m", "7d20m", "30d20m", "30d", "90d", "1y", "all"]
 +export const DEFAULT_CHART_TIME: ChartTimes = "30d"
 +export const $chartTime = atom<ChartTimes>(DEFAULT_CHART_TIME)
  
@@ -279,7 +328,7 @@ index 0778c1a..1689a9e 100644
  /** Container chart filter */
  export const $containerFilter = atom("")
 diff --git a/internal/site/src/lib/utils.ts b/internal/site/src/lib/utils.ts
-index d7900bc..e1ca095 100644
+index d7900bc..0fd857e 100644
 --- a/internal/site/src/lib/utils.ts
 +++ b/internal/site/src/lib/utils.ts
 @@ -1,7 +1,7 @@
@@ -287,7 +336,7 @@ index d7900bc..e1ca095 100644
  import { type ClassValue, clsx } from "clsx"
  import { listenKeys } from "nanostores"
 -import { timeDay, timeHour, timeMinute } from "d3-time"
-+import { timeDay } from "d3-time"
++import { timeDay, timeHour } from "d3-time"
  import { useEffect, useState } from "react"
  import { twMerge } from "tailwind-merge"
  import { toast } from "@/components/ui/use-toast"
@@ -308,7 +357,7 @@ index d7900bc..e1ca095 100644
  export const updateFavicon = (() => {
  	let prevDownCount = 0
  	return (downCount = 0) => {
-@@ -126,46 +136,7 @@ export const updateFavicon = (() => {
+@@ -126,46 +136,34 @@ export const updateFavicon = (() => {
  })()
  
  export const chartTimeData: ChartTimeData = {
@@ -322,8 +371,12 @@ index d7900bc..e1ca095 100644
 -		minVersion: "0.13.0",
 -	},
 -	"1h": {
--		type: "1m",
--		expectedInterval: 60_000,
++	// ARCHIVE FORK: the archive holds three tiers. 1m is the only one that keeps
++	// real peaks — temperatures are averaged with no max alongside, so a 87 C
++	// one-minute spike reads as 50 C once it lands in a 20m bucket.
++	"24h1m": {
+ 		type: "1m",
+ 		expectedInterval: 60_000,
 -		label: () => t`1 hour`,
 -		// ticks: 12,
 -		format: (timestamp: string) => hourWithMinutes(timestamp),
@@ -333,13 +386,16 @@ index d7900bc..e1ca095 100644
 -		type: "10m",
 -		expectedInterval: 60_000 * 10,
 -		label: () => t`12 hours`,
--		ticks: 12,
--		format: (timestamp: string) => hourWithMinutes(timestamp),
++		label: () => t`24 hours (1m)`,
+ 		ticks: 12,
+ 		format: (timestamp: string) => hourWithMinutes(timestamp),
 -		getOffset: (endTime: Date) => timeHour.offset(endTime, -12),
--	},
++		getOffset: (endTime: Date) => timeHour.offset(endTime, -24),
+ 	},
 -	"24h": {
--		type: "20m",
--		expectedInterval: 60_000 * 20,
++	"7d20m": {
+ 		type: "20m",
+ 		expectedInterval: 60_000 * 20,
 -		label: () => t`24 hours`,
 -		format: (timestamp: string) => hourWithMinutes(timestamp),
 -		getOffset: (endTime: Date) => timeHour.offset(endTime, -24),
@@ -348,15 +404,24 @@ index d7900bc..e1ca095 100644
 -		type: "120m",
 -		expectedInterval: 60_000 * 120,
 -		label: () => t`1 week`,
--		ticks: 7,
--		format: (timestamp: string) => formatDay(timestamp),
--		getOffset: (endTime: Date) => timeDay.offset(endTime, -7),
--	},
-+	// ARCHIVE FORK: only the 480m tier is ever imported here, so the sub-30-day ranges are gone
++		label: () => t`7 days (20m)`,
+ 		ticks: 7,
+ 		format: (timestamp: string) => formatDay(timestamp),
+ 		getOffset: (endTime: Date) => timeDay.offset(endTime, -7),
+ 	},
++	"30d20m": {
++		type: "20m",
++		expectedInterval: 60_000 * 20,
++		label: () => t`30 days (20m)`,
++		ticks: 10,
++		format: (timestamp: string) => formatDay(timestamp),
++		getOffset: (endTime: Date) => timeDay.offset(endTime, -30),
++	},
++	// the long ranges stay on 480m, the only tier with years of depth
  	"30d": {
  		type: "480m",
  		expectedInterval: 60_000 * 480,
-@@ -174,6 +145,31 @@ export const chartTimeData: ChartTimeData = {
+@@ -174,6 +172,31 @@ export const chartTimeData: ChartTimeData = {
  		format: (timestamp: string) => formatDay(timestamp),
  		getOffset: (endTime: Date) => timeDay.offset(endTime, -30),
  	},
@@ -389,7 +454,7 @@ index d7900bc..e1ca095 100644
  
  /** Format number to x decimal places, without trailing zeros */
 diff --git a/internal/site/src/types.d.ts b/internal/site/src/types.d.ts
-index 6a00178..cb2cbef 100644
+index 6a00178..d68369e 100644
 --- a/internal/site/src/types.d.ts
 +++ b/internal/site/src/types.d.ts
 @@ -336,7 +336,7 @@ export interface ContainerRecord extends RecordModel {
@@ -397,7 +462,7 @@ index 6a00178..cb2cbef 100644
  }
  
 -export type ChartTimes = "1m" | "1h" | "12h" | "24h" | "1w" | "30d"
-+export type ChartTimes = "1m" | "1h" | "12h" | "24h" | "1w" | "30d" | "90d" | "1y" | "all"
++export type ChartTimes = "1m" | "1h" | "12h" | "24h" | "1w" | "24h1m" | "7d20m" | "30d20m" | "30d" | "90d" | "1y" | "all"
  
  export interface ChartTimeData {
  	[key: string]: {

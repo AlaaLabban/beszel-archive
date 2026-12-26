@@ -1,5 +1,5 @@
 # Beszel hub, archive fork: upstream v0.19.0 + beszel-archive.patch
-# (never purges the 480m tier; adds 90d / 1y / all chart ranges).
+# (longer 1m / 20m / 480m retention; adds detail, 90d / 1y / all chart ranges).
 # Upstream's dockerfile_hub expects a pre-built site; this one builds it too.
 
 FROM oven/bun:1-alpine AS site

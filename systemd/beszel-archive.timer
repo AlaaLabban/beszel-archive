@@ -1,10 +1,11 @@
 [Unit]
-Description=Daily Beszel 480m archive
+Description=Beszel archive sync (every 15 min: the hub purges the 1m tier after 1 hour)
 
 [Timer]
-OnCalendar=*-*-* 04:15:00
+OnCalendar=*:00/15
 Persistent=true
-RandomizedDelaySec=5m
+RandomizedDelaySec=60
+AccuracySec=10s
 
 [Install]
 WantedBy=timers.target

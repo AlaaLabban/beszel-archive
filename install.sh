@@ -12,7 +12,7 @@ set -a; source "$ENV_FILE"; set +a
 [[ -f "$BESZEL_LIVE_DB" ]] || { echo "BESZEL_LIVE_DB not found: $BESZEL_LIVE_DB"; exit 1; }
 [[ "$BESZEL_ARCHIVE_ROOT" == "$HERE" ]] || echo "note: BESZEL_ARCHIVE_ROOT ($BESZEL_ARCHIVE_ROOT) differs from this directory ($HERE)"
 
-chmod 755 "$HERE"/export-480m.py "$HERE"/import-archive.py "$HERE"/build.sh
+chmod 755 "$HERE"/export-tiers.py "$HERE"/import-archive.py "$HERE"/build.sh
 mkdir -p "$BESZEL_ARCHIVE_ROOT/archive" "$BESZEL_ARCHIVE_ROOT/beszel_data/archive-refresh"
 touch "$BESZEL_ARCHIVE_ROOT/beszel_data/archive-refresh/request"
 

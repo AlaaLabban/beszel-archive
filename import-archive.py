@@ -1,21 +1,23 @@
 #!/usr/bin/env python3
-"""Feed the archived 480m records into the beszel-archive hub's database.
+"""Feed the archived records into the beszel-archive hub's database.
 
-Reads <BESZEL_ARCHIVE_ROOT>/archive/*.jsonl (written by export-480m.py) and
-inserts every record the archive hub does not have yet, keyed by the original
-record id, so re-runs are no-ops. Each system named in the archive gets a
-`systems` row on first sight, created as *paused* so the hub never tries to
-poll an agent for it, and attached to every user of the archive hub so it is
-visible under PocketBase's access rules.
+Reads the JSONL files written by export-tiers.py and inserts anything the
+archive hub does not have yet, keyed by the original record id. Each system
+named in the archive gets a `systems` row on first sight, created as *paused*
+so the hub never tries to poll an agent for it, and attached to every user of
+the archive hub so it is visible under PocketBase's access rules.
 
-Writes straight into the SQLite file while the hub runs (WAL mode, busy
-timeout) — PocketBase reads records from the DB on every API call, so charts
-pick the new rows up on the next page load. Refuses to run until the first
-user has been created in the archive hub UI, because a system without a user
-would be invisible there.
+The files are append-only, so progress is a byte offset per file in
+.import-state.json: each run parses only what was appended since last time.
+That matters for the 1m tier, which adds ~1,440 lines a day per system and
+table; re-reading the whole archive every 15 minutes would not scale.
 
-Also writes its outcome to beszel_data/archive-refresh/result, which the
-hub's "Refresh archive" button waits for (see archive_refresh.go in the patch).
+Writes straight into the SQLite file while the hub runs (WAL, busy timeout);
+PocketBase reads records from the DB on every API call, so charts pick the
+new rows up on the next page load. Refuses to run until the first user has
+been created in the archive hub UI, because a system without a user would be
+invisible there. Also writes its outcome to beszel_data/archive-refresh/result,
+which the hub's "Refresh archive" button waits for.
 """
 import json
 import os
@@ -30,12 +32,12 @@ NTFY_URL = os.environ.get("NTFY_URL", "")
 NTFY_TOKEN = os.environ.get("NTFY_TOKEN", "")
 
 ARCHIVE_DIR = ROOT / "archive"
-SOURCES = {
-    "system_stats": ARCHIVE_DIR / "system_stats-480m.jsonl",
-    "container_stats": ARCHIVE_DIR / "container_stats-480m.jsonl",
-}
 DB = ROOT / "beszel_data" / "data.db"
+STATE_FILE = ROOT / "beszel_data" / ".import-state.json"
 RESULT_FILE = ROOT / "beszel_data" / "archive-refresh" / "result"
+TABLES = ("system_stats", "container_stats")
+TIERS = ("1m", "20m", "480m")
+BATCH = 5000
 
 
 def notify_failure(text):
@@ -61,11 +63,13 @@ def write_result(text):
         print(f"could not write result file: {e}", file=sys.stderr)
 
 
-def read_jsonl(path):
-    if not path.exists():
-        return []
-    with open(path) as f:
-        return [json.loads(line) for line in f if line.strip()]
+def load_state():
+    if STATE_FILE.exists():
+        try:
+            return json.loads(STATE_FILE.read_text())
+        except (OSError, ValueError):
+            print("state file unreadable, re-importing from the start", file=sys.stderr)
+    return {}
 
 
 def ensure_system(db, name, user_ids, latest_stats):
@@ -84,39 +88,72 @@ def ensure_system(db, name, user_ids, latest_stats):
 
 
 def main():
-    db = sqlite3.connect(DB, timeout=30)
-    db.execute("PRAGMA busy_timeout = 30000")
+    db = sqlite3.connect(DB, timeout=60)
+    db.execute("PRAGMA busy_timeout = 60000")
     user_ids = [r[0] for r in db.execute("SELECT id FROM users")]
     if not user_ids:
         raise SystemExit("archive hub has no user yet — open it in a browser, create one, then re-run")
 
+    state = load_state()
+    system_ids = {}
     summary = []
-    with db:
-        for table, path in SOURCES.items():
-            records = read_jsonl(path)
-            if not records:
-                summary.append(f"{table}: archive empty")
-                continue
-            latest = {}
-            for r in records:
-                if isinstance(r.get("stats"), dict):
-                    latest[r["system"]] = r["stats"]
-            system_ids = {name: ensure_system(db, name, user_ids, latest.get(name, {}))
-                          for name in {r["system"] for r in records}}
-            before = db.total_changes
-            db.executemany(
-                f"INSERT OR IGNORE INTO {table} (id, system, type, stats, created, updated) "
-                "VALUES (?, ?, '480m', ?, ?, ?)",
-                [(r["id"], system_ids[r["system"]], json.dumps(r["stats"], separators=(",", ":")),
-                  r["created"], r["created"]) for r in records],
-            )
-            added = db.total_changes - before
-            total = db.execute(f"SELECT count(*) FROM {table} WHERE type = '480m'").fetchone()[0]
-            summary.append(f"{table}: +{added} imported, {total} in archive hub, {len(records)} in jsonl")
+    sources = [(t, f"{t}-{tier}.jsonl", tier) for t in TABLES for tier in TIERS]
+    for table, filename, tier in sources:
+        path = ARCHIVE_DIR / filename
+        if not path.exists():
+            continue
+        key = path.name
+        offset = state.get(key, 0)
+        size = path.stat().st_size
+        if offset > size:  # file was truncated or rebuilt — start over
+            offset = 0
+        if offset == size:
+            continue
+
+        added = 0
+        with open(path) as f:
+            f.seek(offset)
+            batch = []
+            for line in f:
+                if not line.strip():
+                    continue
+                rec = json.loads(line)
+                name = rec["system"]
+                if name not in system_ids:
+                    stats = rec["stats"] if isinstance(rec["stats"], dict) else {}
+                    system_ids[name] = ensure_system(db, name, user_ids, stats)
+                batch.append((rec["id"], system_ids[name], tier,
+                              json.dumps(rec["stats"], separators=(",", ":")),
+                              rec["created"], rec["created"]))
+                if len(batch) >= BATCH:
+                    added += flush(db, table, batch)
+                    batch = []
+            added += flush(db, table, batch)
+            state[key] = f.tell()
+        total = db.execute(
+            f"SELECT count(*) FROM {table} WHERE type = ?", (tier,)).fetchone()[0]
+        summary.append(f"{tier}/{table.split('_')[0]} +{added} ({total})")
+    db.commit()
     db.close()
-    line = " | ".join(summary)
+
+    tmp = STATE_FILE.with_suffix(".tmp")
+    tmp.write_text(json.dumps(state, indent=1))
+    tmp.replace(STATE_FILE)
+
+    line = " | ".join(summary) if summary else "nothing new"
     print(line)
     write_result(line)
+
+
+def flush(db, table, batch):
+    if not batch:
+        return 0
+    before = db.total_changes
+    db.executemany(
+        f"INSERT OR IGNORE INTO {table} (id, system, type, stats, created, updated) "
+        "VALUES (?, ?, ?, ?, ?, ?)", batch)
+    db.commit()
+    return db.total_changes - before
 
 
 if __name__ == "__main__":

@@ -1,0 +1,147 @@
+#!/usr/bin/env python3
+"""Archive Beszel records before the hub deletes them.
+
+Beszel keeps each tier only as long as the chart that shows it: 1m for an
+hour, 20m for a day, 480m for 30 days. This appends every new record of the
+configured tiers to append-only JSONL files under <BESZEL_ARCHIVE_ROOT>/archive/.
+
+Why 1m matters: temperatures are stored as a MEAN with no max alongside
+(unlike cpu/memory, which carry cpum/mm), so a one-minute spike is erased by
+averaging: a measured 87.25 C spike read as 59 C in the 10m record and 50 C
+in the 20m one. Only the 1m tier holds the real value, and it
+survives one hour, which is why this runs every 15 minutes.
+
+Progress is tracked per (table, tier) in .export-state.json, so each run reads
+only new rows and the JSONL files are never re-scanned — necessary once the
+1m files reach hundreds of thousands of lines.
+
+Reads the live database read-only. Under WAL a reader never blocks the hub's
+writes, so no snapshot copy is made: at this frequency copying the whole DB
+would add gigabytes of pointless SSD writes per day. Configuration comes from
+the environment (see beszel-archive.env).
+"""
+import json
+import os
+import pathlib
+import pwd
+import sqlite3
+import sys
+import traceback
+import urllib.request
+
+DB = os.environ["BESZEL_LIVE_DB"]
+ROOT = pathlib.Path(os.environ["BESZEL_ARCHIVE_ROOT"])
+OWNER = os.environ.get("BESZEL_ARCHIVE_OWNER", "")
+NTFY_URL = os.environ.get("NTFY_URL", "")
+NTFY_TOKEN = os.environ.get("NTFY_TOKEN", "")
+
+OUT_DIR = ROOT / "archive"
+STATE_FILE = OUT_DIR / ".export-state.json"
+TABLES = ("system_stats", "container_stats")
+TIERS = ("1m", "20m", "480m")
+
+
+def notify_failure(text):
+    """Best-effort push to ntfy; silently skipped when no token is configured."""
+    if not (NTFY_URL and NTFY_TOKEN):
+        return
+    try:
+        req = urllib.request.Request(
+            NTFY_URL, data=text.encode(), method="POST",
+            headers={"Authorization": f"Bearer {NTFY_TOKEN}",
+                     "Title": "Beszel archive FAILED", "Priority": "high", "Tags": "warning"})
+        urllib.request.urlopen(req, timeout=10).read()
+    except Exception as e:  # notification is best effort
+        print(f"ntfy notify failed: {e}", file=sys.stderr)
+
+
+def load_state():
+    if STATE_FILE.exists():
+        try:
+            return json.loads(STATE_FILE.read_text())
+        except (OSError, ValueError):
+            print("state file unreadable, rebuilding from the JSONL files", file=sys.stderr)
+    return {}
+
+
+def save_state(state):
+    tmp = STATE_FILE.with_suffix(".tmp")
+    tmp.write_text(json.dumps(state, indent=1))
+    tmp.replace(STATE_FILE)
+
+
+def chown_archive():
+    if OWNER:
+        uid, gid = pwd.getpwnam(OWNER).pw_uid, pwd.getpwnam(OWNER).pw_gid
+        for p in list(OUT_DIR.glob("*.jsonl")) + [STATE_FILE]:
+            os.chown(p, uid, gid)
+
+
+def seed_from_existing(path):
+    """First run after the state file appears: resume from what is already archived."""
+    last, ids = "", []
+    if not path.exists():
+        return {"last": last, "ids": ids}
+    with open(path) as f:
+        for line in f:
+            if not line.strip():
+                continue
+            rec = json.loads(line)
+            if rec["created"] > last:
+                last, ids = rec["created"], [rec["id"]]
+            elif rec["created"] == last:
+                ids.append(rec["id"])
+    return {"last": last, "ids": ids}
+
+
+def main():
+    OUT_DIR.mkdir(parents=True, exist_ok=True)
+    state = load_state()
+    db = sqlite3.connect(f"file:{DB}?mode=ro", uri=True, timeout=30)
+    db.row_factory = sqlite3.Row
+    names = {r["id"]: r["name"] for r in db.execute("SELECT id, name FROM systems")}
+
+    summary = []
+    for table in TABLES:
+        for tier in TIERS:
+            out = OUT_DIR / f"{table}-{tier}.jsonl"
+            key = f"{table}/{tier}"
+            marker = state.get(key) or seed_from_existing(out)
+            # ">=" plus the id list covers several records sharing one timestamp
+            # (one per system) without re-reading the file.
+            rows = db.execute(
+                f"SELECT id, system, created, stats FROM {table} "
+                "WHERE type = ? AND created >= ? ORDER BY created",
+                (tier, marker["last"]),
+            ).fetchall()
+            seen = set(marker["ids"])
+            new = [r for r in rows if r["id"] not in seen]
+            if new:
+                with open(out, "a") as f:
+                    for r in new:
+                        f.write(json.dumps({
+                            "id": r["id"],
+                            "created": r["created"],
+                            "system": names.get(r["system"], r["system"]),
+                            "stats": json.loads(r["stats"]) if r["stats"] else None,
+                        }, separators=(",", ":")) + "\n")
+                last = new[-1]["created"]
+                state[key] = {"last": last, "ids": [r["id"] for r in new if r["created"] == last]}
+            else:
+                state[key] = marker
+            summary.append(f"{tier}/{table.split('_')[0]}+{len(new)}")
+    db.close()
+
+    save_state(state)
+    chown_archive()
+    print(" ".join(summary))
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except Exception:
+        err = traceback.format_exc()
+        print(err, file=sys.stderr)
+        notify_failure(f"beszel-archive export failed:\n{err.strip().splitlines()[-1]}")
+        sys.exit(1)

@@ -1,5 +1,6 @@
-# Beszel ARCHIVE hub — a patched build of henrygd/beszel that never expires the
-# 480m (8-hour average) tier and shows 30d / 90d / 1y / all-time charts.
+# Beszel ARCHIVE hub — a patched build of henrygd/beszel that keeps the 480m
+# (8-hour average) tier forever, plus 2 days of 1m and 31 days of 20m records,
+# and shows 24h / 7d / 30d detail charts next to 30d / 90d / 1y / all-time.
 # It has no agent of its own: the export/import scripts feed it from your
 # normal hub's database. Build the image first with ./build.sh.
 services:
