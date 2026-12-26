@@ -39,6 +39,11 @@ TABLES = ("system_stats", "container_stats")
 TIERS = ("1m", "20m", "480m")
 BATCH = 5000
 
+# spikes.jsonl holds one row per over-threshold temperature event, loaded as
+# `type = spike` so the archive hub's spike log can query it. Beszel's own purge
+# only knows its five real tiers, so these rows are never deleted.
+SPIKES_FILE = ARCHIVE_DIR / "spikes.jsonl"
+
 
 def notify_failure(text):
     """Best-effort push to ntfy; silently skipped when no token is configured."""
@@ -133,6 +138,9 @@ def main():
         total = db.execute(
             f"SELECT count(*) FROM {table} WHERE type = ?", (tier,)).fetchone()[0]
         summary.append(f"{tier}/{table.split('_')[0]} +{added} ({total})")
+    spikes = sync_spikes(db, system_ids, user_ids)
+    if spikes:
+        summary.append(spikes)
     db.commit()
     db.close()
 
@@ -143,6 +151,26 @@ def main():
     line = " | ".join(summary) if summary else "nothing new"
     print(line)
     write_result(line)
+
+
+def sync_spikes(db, system_ids, user_ids):
+    """Make the hub's spike rows match spikes.jsonl. The file is small and can be
+    rebuilt with another threshold, so it is compared in full on every run."""
+    if not SPIKES_FILE.exists():
+        return None
+    with open(SPIKES_FILE) as f:
+        events = {r["id"]: r for r in (json.loads(line) for line in f if line.strip())}
+    known = {r[0] for r in db.execute("SELECT id FROM system_stats WHERE type = 'spike'")}
+    for name in {r["system"] for r in events.values()} - system_ids.keys():
+        system_ids[name] = ensure_system(db, name, user_ids, {})
+    gone, new = known - events.keys(), events.keys() - known
+    db.executemany("DELETE FROM system_stats WHERE id = ?", [(i,) for i in gone])
+    db.executemany(
+        "INSERT INTO system_stats (id, system, type, stats, created, updated) VALUES (?, ?, 'spike', ?, ?, ?)",
+        [(i, system_ids[events[i]["system"]], json.dumps(events[i]["stats"], separators=(",", ":")),
+          events[i]["created"], events[i]["created"]) for i in new])
+    db.commit()
+    return f"spikes +{len(new)} -{len(gone)} ({len(events)})" if new or gone else None
 
 
 def flush(db, table, batch):

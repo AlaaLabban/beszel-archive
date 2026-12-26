@@ -11,6 +11,16 @@ Beszel stores metrics in tiers and deletes each tier once it is older than the c
 
 Beszel stores temperatures as a mean, with no maximum next to it (CPU and memory do carry one), so averaging erases short peaks. One measured spike of **87.25 °C** in a `1m` record read as **59 °C** in the `10m` record and **50 °C** in the `20m` one. The hub deletes `1m` records after an hour, which is why the sync runs every 15 minutes.
 
+### Temperature spike log
+
+While exporting `1m` rows, the exporter also folds consecutive samples at or above a threshold (`SPIKE_THRESHOLD_C`, 75 °C by default) into events and appends them to `archive/spikes.jsonl`. The archive hub lists them under the temperature chart, newest first: sensor, start, duration, peak. They stay after the `1m` records behind them have left the hub. To apply a new threshold to the past, run the rescan and then a normal sync:
+
+```bash
+set -a; source beszel-archive.env; set +a
+sudo -E python3 export-tiers.py --rescan-spikes
+sudo systemctl start beszel-archive.service
+```
+
 ### How long each tier lives
 
 | Tier | Normal hub | Archive hub | JSONL files |
@@ -28,6 +38,7 @@ Your normal hub is untouched. The archive hub is a second container on port `809
 - `internal/records/records_deletion.go` (and its test) — retention: `1m` 1 hour → 2 days, `20m` 1 day → 31 days, `480m` 30 days → 100 years.
 - `internal/site/src/lib/utils.ts`, `types.d.ts`, `lib/stores.ts`, `charts/chart-time-select.tsx`, `routes/system/use-system-data.ts`, `routes/system/chart-data.ts` — the ranges nothing feeds (`1h`, `12h`, `24h`, `1w`) are replaced by `24 hours (1m)`, `7 days (20m)` and `30 days (20m)`, 30 days becomes the default, `90d` / `1y` / `all` are added, and "All time" starts its axis at the earliest stored record.
 - `internal/hub/archive_refresh.go` + `api.go` — `POST /api/beszel/archive-refresh` (login required, read-only users excluded).
+- `internal/site/src/components/routes/system/spike-log.tsx` (+ `system.tsx`) — the **Temperature spikes** card.
 - `internal/site/src/components/navbar.tsx` — the **Refresh archive** button (desktop + mobile menu).
 
 ## Requirements
@@ -93,8 +104,8 @@ sudo ./install.sh                  # re-renders the units: new script name, new 
 | `beszel-archive.patch` | the fork, as a diff against upstream `v0.19.0` |
 | `Dockerfile`, `build.sh` | reproducible image build (bun site build + Go) |
 | `docker-compose.yml` | the archive hub container |
-| `export-tiers.py` | live DB → JSONL |
+| `export-tiers.py` | live DB → JSONL, and the temperature spike log |
 | `import-archive.py` | JSONL → archive hub DB, writes the refresh `result` |
 | `systemd/` | timer, service (export → import), path unit for the button |
 | `install.sh` | renders the units with your paths and enables them |
-| `beszel-archive.env.example` | the four settings everything reads |
+| `beszel-archive.env.example` | the settings everything reads |

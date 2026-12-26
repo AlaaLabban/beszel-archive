@@ -20,6 +20,7 @@ writes, so no snapshot copy is made: at this frequency copying the whole DB
 would add gigabytes of pointless SSD writes per day. Configuration comes from
 the environment (see beszel-archive.env).
 """
+import hashlib
 import json
 import os
 import pathlib
@@ -28,6 +29,7 @@ import sqlite3
 import sys
 import traceback
 import urllib.request
+from datetime import datetime, timezone
 
 DB = os.environ["BESZEL_LIVE_DB"]
 ROOT = pathlib.Path(os.environ["BESZEL_ARCHIVE_ROOT"])
@@ -37,8 +39,16 @@ NTFY_TOKEN = os.environ.get("NTFY_TOKEN", "")
 
 OUT_DIR = ROOT / "archive"
 STATE_FILE = OUT_DIR / ".export-state.json"
+SPIKES_FILE = OUT_DIR / "spikes.jsonl"
 TABLES = ("system_stats", "container_stats")
 TIERS = ("1m", "20m", "480m")
+
+# Spike log: temperatures are archived as means, so a short peak is invisible in
+# any chart coarser than 1m. While exporting 1m rows we also record every run of
+# consecutive over-threshold samples per sensor as one event, written to
+# spikes.jsonl and imported as `type = spike` rows the UI can list.
+SPIKE_THRESHOLD = float(os.environ.get("SPIKE_THRESHOLD_C") or 75)  # degrees C
+SPIKE_GAP_SECONDS = 5 * 60  # samples further apart than this start a new event
 
 
 def notify_failure(text):
@@ -94,6 +104,91 @@ def seed_from_existing(path):
     return {"last": last, "ids": ids}
 
 
+def parse_ts(value):
+    """Beszel stores 'YYYY-MM-DD HH:MM:SS.mmmZ'."""
+    return datetime.strptime(value[:23], "%Y-%m-%d %H:%M:%S.%f").replace(tzinfo=timezone.utc)
+
+
+def spike_id(system, sensor, start):
+    return hashlib.sha1(f"{system}|{sensor}|{start}".encode()).hexdigest()[:15]
+
+
+def detect_spikes(records, open_events):
+    """Fold over-threshold 1m samples into events. Returns (closed, still_open).
+
+    `records` is [(created, system, temps)] in time order; `open_events` carries
+    events still running from the previous invocation, keyed "system|sensor".
+    """
+    closed = []
+    for created, system, temps in records:
+        for sensor, value in (temps or {}).items():
+            if not isinstance(value, (int, float)) or value < SPIKE_THRESHOLD:
+                continue
+            key = f"{system}|{sensor}"
+            ev = open_events.get(key)
+            if ev and (parse_ts(created) - parse_ts(ev["end"])).total_seconds() <= SPIKE_GAP_SECONDS:
+                ev["end"] = created
+                ev["peak"] = max(ev["peak"], value)
+                ev["n"] += 1
+            else:
+                if ev:
+                    closed.append(ev)
+                open_events[key] = {"system": system, "sensor": sensor, "start": created,
+                                    "end": created, "peak": value, "n": 1}
+    return closed, open_events
+
+
+def finalize_spikes(open_events, now_ts):
+    """Close events whose sensor has been below the threshold long enough."""
+    closed = []
+    for key, ev in list(open_events.items()):
+        if now_ts and (now_ts - parse_ts(ev["end"])).total_seconds() > SPIKE_GAP_SECONDS:
+            closed.append(ev)
+            del open_events[key]
+    return closed
+
+
+def write_spikes(events):
+    if not events:
+        return 0
+    with open(SPIKES_FILE, "a") as f:
+        for ev in sorted(events, key=lambda e: e["start"]):
+            f.write(json.dumps({
+                "id": spike_id(ev["system"], ev["sensor"], ev["start"]),
+                "created": ev["start"],
+                "system": ev["system"],
+                "stats": {"s": ev["sensor"], "p": round(ev["peak"], 2), "end": ev["end"],
+                          "n": ev["n"], "th": SPIKE_THRESHOLD},
+            }, separators=(",", ":")) + "\n")
+    return len(events)
+
+
+def rescan_spikes():
+    """Rebuild spikes.jsonl from everything already archived at 1m.
+
+    Run this after changing SPIKE_THRESHOLD_C; the importer notices the new file
+    and replaces the events it had loaded.
+    """
+    path = OUT_DIR / "system_stats-1m.jsonl"
+    records = []
+    if path.exists():
+        with open(path) as f:
+            for line in f:
+                if line.strip():
+                    rec = json.loads(line)
+                    records.append((rec["created"], rec["system"], (rec["stats"] or {}).get("t", {})))
+    records.sort()
+    closed, still_open = detect_spikes(records, {})
+    closed += finalize_spikes(still_open, parse_ts(records[-1][0]) if records else None)
+    SPIKES_FILE.write_text("")
+    count = write_spikes(closed)
+    state = load_state()
+    state["spikes/open"] = still_open  # the next normal run carries these on
+    save_state(state)
+    chown_archive()
+    print(f"rescan: {len(records)} 1m records -> {count} spike events, {len(still_open)} still open")
+
+
 def main():
     OUT_DIR.mkdir(parents=True, exist_ok=True)
     state = load_state()
@@ -130,6 +225,16 @@ def main():
             else:
                 state[key] = marker
             summary.append(f"{tier}/{table.split('_')[0]}+{len(new)}")
+
+            if tier == "1m" and table == "system_stats":
+                samples = [(r["created"], names.get(r["system"], r["system"]),
+                            (json.loads(r["stats"]) if r["stats"] else {}).get("t", {})) for r in new]
+                open_events = state.get("spikes/open", {})
+                closed, open_events = detect_spikes(samples, open_events)
+                newest = samples[-1][0] if samples else None
+                closed += finalize_spikes(open_events, parse_ts(newest) if newest else None)
+                state["spikes/open"] = open_events
+                summary.append(f"spikes+{write_spikes(closed)}")
     db.close()
 
     save_state(state)
@@ -139,6 +244,9 @@ def main():
 
 if __name__ == "__main__":
     try:
+        if "--rescan-spikes" in sys.argv:
+            rescan_spikes()
+            sys.exit(0)
         main()
     except Exception:
         err = traceback.format_exc()

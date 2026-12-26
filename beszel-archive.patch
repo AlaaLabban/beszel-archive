@@ -220,6 +220,35 @@ index 956338f..6fb81be 100644
  				{!isReadOnlyUser() && (
  					<Button variant="outline" className="flex gap-1 ms-2" onClick={() => setAddSystemDialogOpen(true)}>
  						<PlusIcon className="h-4 w-4 -ms-1" />
+diff --git a/internal/site/src/components/routes/system.tsx b/internal/site/src/components/routes/system.tsx
+index 1035cb0..5fc2a21 100644
+--- a/internal/site/src/components/routes/system.tsx
++++ b/internal/site/src/components/routes/system.tsx
+@@ -11,6 +11,7 @@ import { RootDiskCharts, ExtraFsCharts } from "./system/charts/disk-charts"
+ import { ZfsCharts } from "./system/charts/zfs-charts"
+ import { BandwidthChart, ContainerNetworkChart } from "./system/charts/network-charts"
+ import { TemperatureChart, FanChart, BatteryChart } from "./system/charts/sensor-charts"
++import SpikeLog from "./system/spike-log"
+ import { GpuPowerChart, GpuCharts } from "./system/charts/gpu-charts"
+ import { LazyContainersTable, LazySmartTable, LazySystemdTable, LazyZfsTable } from "./system/lazy-tables"
+ import { LoadAverageChart } from "./system/charts/load-average-chart"
+@@ -125,6 +126,8 @@ export default memo(function SystemDetail({ id }: { id: string }) {
+ 
+ 					<TemperatureChart {...coreProps} />
+ 
++					<SpikeLog systemId={system.id} />
++
+ 					<FanChart {...coreProps} />
+ 
+ 					<BatteryChart system={system} {...coreProps} />
+@@ -196,6 +199,7 @@ export default memo(function SystemDetail({ id }: { id: string }) {
+ 						<LoadAverageChart chartData={chartData} grid={grid} dataEmpty={dataEmpty} />
+ 						<BandwidthChart {...coreProps} systemStats={systemStats} />
+ 						<TemperatureChart {...coreProps} setPageBottomExtraMargin={setPageBottomExtraMargin} />
++						<SpikeLog systemId={system.id} />
+ 						<FanChart {...coreProps} />
+ 						<BatteryChart system={system} {...coreProps} />
+ 						<SwapChart chartData={chartData} grid={grid} dataEmpty={dataEmpty} systemStats={systemStats} />
 diff --git a/internal/site/src/components/routes/system/chart-data.ts b/internal/site/src/components/routes/system/chart-data.ts
 index 8769caa..2068d54 100644
 --- a/internal/site/src/components/routes/system/chart-data.ts
@@ -254,6 +283,125 @@ index 8769caa..2068d54 100644
  	}
  	cache.set("td", { time: now.getTime(), data, chartTime })
  	return data
+diff --git a/internal/site/src/components/routes/system/spike-log.tsx b/internal/site/src/components/routes/system/spike-log.tsx
+new file mode 100644
+index 0000000..042e081
+--- /dev/null
++++ b/internal/site/src/components/routes/system/spike-log.tsx
+@@ -0,0 +1,113 @@
++import { Trans } from "@lingui/react/macro"
++import { useEffect, useState } from "react"
++import { Card, CardDescription, CardHeader, CardTitle } from "@/components/ui/card"
++import { ThermometerIcon } from "@/components/ui/icons"
++import { pb } from "@/lib/api"
++import { formatDay, hourWithMinutes } from "@/lib/utils"
++
++/** ARCHIVE FORK: the temperature spike log.
++ *
++ * Averaged records keep no maximum for temperatures, so a short peak is gone
++ * from every chart coarser than 1m. The archive exporter folds over-threshold
++ * 1m samples into events and stores them as `type = spike` rows; this lists
++ * them, newest first, independently of the selected chart range.
++ */
++
++type SpikeRecord = {
++	id: string
++	created: string
++	stats: { s: string; p: number; end: string; n: number; th: number }
++}
++
++const MAX_ROWS = 100
++
++function duration(start: string, end: string, samples: number) {
++	const minutes = Math.max(Math.round((new Date(end).getTime() - new Date(start).getTime()) / 60_000), 0) + 1
++	return minutes === 1 ? `1 min` : `${minutes} min (${samples} samples)`
++}
++
++export default function SpikeLog({ systemId }: { systemId: string }) {
++	const [spikes, setSpikes] = useState<SpikeRecord[]>([])
++	const [loading, setLoading] = useState(true)
++
++	useEffect(() => {
++		if (!systemId) {
++			return
++		}
++		let cancelled = false
++		pb.collection<SpikeRecord>("system_stats")
++			.getList(1, MAX_ROWS, {
++				filter: pb.filter("system={:id} && type={:type}", { id: systemId, type: "spike" }),
++				fields: "id,created,stats",
++				sort: "-created",
++			})
++			.then((res) => !cancelled && setSpikes(res.items))
++			.catch(() => !cancelled && setSpikes([]))
++			.finally(() => !cancelled && setLoading(false))
++		return () => {
++			cancelled = true
++		}
++	}, [systemId])
++
++	const threshold = spikes[0]?.stats?.th ?? 75
++
++	return (
++		<Card className="xl:col-span-2">
++			<CardHeader className="pb-3">
++				<CardTitle className="flex items-center gap-2">
++					<ThermometerIcon className="h-4 w-4 opacity-85" />
++					<Trans>Temperature spikes</Trans>
++				</CardTitle>
++				<CardDescription>
++					<Trans>Every run above {threshold}°C, from 1-minute samples — averaged charts hide these.</Trans>
++				</CardDescription>
++			</CardHeader>
++			<div className="px-6 pb-5">
++				{loading ? (
++					<p className="text-sm text-muted-foreground py-2">
++						<Trans>Loading…</Trans>
++					</p>
++				) : spikes.length === 0 ? (
++					<p className="text-sm text-muted-foreground py-2">
++						<Trans>No spikes recorded.</Trans>
++					</p>
++				) : (
++					<div className="overflow-x-auto max-h-96 overflow-y-auto">
++						<table className="w-full text-sm">
++							<thead className="sticky top-0 bg-card">
++								<tr className="text-muted-foreground text-start">
++									<th className="text-start font-medium py-1.5 pe-4">
++										<Trans>Sensor</Trans>
++									</th>
++									<th className="text-start font-medium py-1.5 pe-4">
++										<Trans>Started</Trans>
++									</th>
++									<th className="text-start font-medium py-1.5 pe-4">
++										<Trans>Lasted</Trans>
++									</th>
++									<th className="text-end font-medium py-1.5">
++										<Trans>Peak</Trans>
++									</th>
++								</tr>
++							</thead>
++							<tbody>
++								{spikes.map((spike) => (
++									<tr key={spike.id} className="border-t border-border/60">
++										<td className="py-1.5 pe-4 font-medium">{spike.stats.s}</td>
++										<td className="py-1.5 pe-4 tabular-nums text-muted-foreground">
++											{formatDay(spike.created)} {hourWithMinutes(spike.created)}
++										</td>
++										<td className="py-1.5 pe-4 tabular-nums text-muted-foreground">
++											{duration(spike.created, spike.stats.end, spike.stats.n)}
++										</td>
++										<td className="py-1.5 text-end tabular-nums font-semibold">{spike.stats.p}°C</td>
++									</tr>
++								))}
++							</tbody>
++						</table>
++					</div>
++				)}
++			</div>
++		</Card>
++	)
++}
 diff --git a/internal/site/src/components/routes/system/use-system-data.ts b/internal/site/src/components/routes/system/use-system-data.ts
 index c83d2df..e0042a1 100644
 --- a/internal/site/src/components/routes/system/use-system-data.ts
